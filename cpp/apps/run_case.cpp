@@ -18,13 +18,16 @@ static void print_kv(const wavecage::RunReport& r, const wavecage::CaseSpec& c) 
   std::cout << "空间步=" << r.dx << "\n";
   std::cout << "时间步=" << r.dt << "\n";
   std::cout << "稳定比=" << r.cfl << "\n";
+  std::cout << "稳定比门限=" << c.cfl_limit << "\n";
   std::cout << "稳定比通过=" << (r.gate_cfl.ok ? "是" : "否") << "\n";
   std::cout << "初能量=" << r.energy0 << "\n";
   std::cout << "末能量=" << r.energy1 << "\n";
   std::cout << "能量漂移=" << r.energy_drift << "\n";
+  std::cout << "能量漂移门限=" << c.energy_drift_limit << "\n";
   std::cout << "能量通过=" << (r.gate_energy.ok ? "是" : "否") << "\n";
   std::cout << "最大对照误差=" << r.max_abs_err << "\n";
   std::cout << "二范对照误差=" << r.l2_err << "\n";
+  std::cout << "对照误差门限=" << c.err_limit << "\n";
   std::cout << "对照通过=" << (r.gate_error.ok ? "是" : "否") << "\n";
   std::cout << "耗时毫秒=" << r.elapsed_ms << "\n";
   std::cout << "耗时通过=" << (r.gate_time.ok ? "是" : "否") << "\n";

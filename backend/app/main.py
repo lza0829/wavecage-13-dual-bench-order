@@ -1,15 +1,18 @@
 # -*- coding: utf-8 -*-
 from __future__ import annotations
 
+import json
 import os
 from pathlib import Path
 from typing import Any
 
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, Query
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 
 from .catalog import CASES, DRILLS
+from .ledger import Ledger, format_clock, stamp_compact
 from .workspace import WaveWorkspace
 
 ROOT = Path(
@@ -29,63 +32,43 @@ app.add_middleware(
 )
 
 ws = WaveWorkspace(ROOT)
+ledger = Ledger(
+    ws,
+    ws.data / "ledger",
+    solve_limit_ms=SOLVE_MS_LIMIT,
+    asan_limit_ms=ASAN_MS_LIMIT,
+)
+
+# 取证样本允许的两个根：仓库 evidence/ 与运行目录 data-run/evidence/（compose 挂载）。
+EVIDENCE_ROOTS = [ROOT / "evidence", ws.data / "evidence"]
 
 
 class CaseBody(BaseModel):
     编号: str = Field(min_length=1)
+    路径: str | None = None  # 验收路径标记：甲 / 乙（仅入台账，不影响计算）
+    旁侧: bool = False      # 旁侧干扰演练（如烫手稳定比），不计入路径口径
 
 
 class DrillBody(BaseModel):
     编号: str = Field(min_length=1)
+    路径: str | None = None
+    旁侧: bool = False
 
 
-def _gates(solve: dict[str, Any] | None, asan: dict[str, Any] | None) -> dict[str, Any]:
-    s = solve or ws._last_solve or {}
-    a = asan if asan is not None else ws._last_asan
-    faults = ws.stats.process_faults
-    solve_ms = float(s.get("耗时毫秒") or 0)
-    asan_ms = float((a or {}).get("耗时毫秒") or 0) if a else 0.0
-    asan_clean = (a or {}).get("安检净")
-    return {
-        "进程异常": {
-            "通过": faults == 0,
-            "实际": faults,
-            "上限": 0,
-            "说明": "求解/安检不得异常退出",
-        },
-        "稳定比": {
-            "通过": bool(s.get("稳定比通过")),
-            "实际": s.get("稳定比"),
-            "说明": "稳定比须落在门内",
-        },
-        "能量漂移": {
-            "通过": bool(s.get("能量通过")),
-            "实际": s.get("能量漂移"),
-            "说明": "能量漂移须落在门内",
-        },
-        "对照误差": {
-            "通过": bool(s.get("对照通过")),
-            "实际": s.get("最大对照误差"),
-            "说明": "与参考解最大误差须落在门内",
-        },
-        "求解耗时": {
-            "通过": solve_ms <= SOLVE_MS_LIMIT if s else False,
-            "实际毫秒": round(solve_ms, 2),
-            "上限毫秒": SOLVE_MS_LIMIT,
-            "说明": "单次求解耗时",
-        },
-        "内存安检": {
-            "通过": bool(asan_clean) if asan_clean is not None else False,
-            "实际": "净" if asan_clean else ("未跑" if asan_clean is None else "红"),
-            "说明": "净化编译下不得非法访问",
-        },
-        "安检耗时": {
-            "通过": (asan_ms <= ASAN_MS_LIMIT) if a else False,
-            "实际毫秒": round(asan_ms, 2) if a else None,
-            "上限毫秒": ASAN_MS_LIMIT,
-            "说明": "单次安检耗时",
-        },
-    }
+def _班次() -> dict[str, int]:
+    return ledger.counters()
+
+
+def _validate_case(case_id: str) -> None:
+    if case_id not in {c["编号"] for c in CASES}:
+        raise HTTPException(400, "未知工况")
+
+
+def _validate_drill(drill_id: str) -> dict[str, Any]:
+    d = next((x for x in DRILLS if x["编号"] == drill_id), None)
+    if not d:
+        raise HTTPException(400, "未知演练")
+    return d
 
 
 @app.on_event("startup")
@@ -101,6 +84,8 @@ def health():
 @app.get("/api/status")
 def status():
     tools = ws.tool_status()
+    snap = ledger.snapshot()
+    active = snap["当前轮次"]
     return {
         "求解次数": ws.stats.solve_count,
         "安检次数": ws.stats.asan_count,
@@ -111,7 +96,13 @@ def status():
         "构建器就绪": tools["构建器"],
         "普通二进制就绪": tools["普通二进制"],
         "净化二进制就绪": tools["净化二进制"],
-        "说明": "弦笼实验台运行中。左侧弦册选工况，中间弦床看轮廓，右侧闸列看裁决，底栏跑演练与摘要。",
+        "当前工况": snap["当前工况"],
+        "当前轮次号": snap["当前轮次号"],
+        "当前轮次对齐": bool(active and active["对齐"]["对齐"]) if active else None,
+        "当前轮次四闸齐": bool(active and active["门闩"]["四项齐"]) if active else None,
+        "轮次总数": snap["轮次总数"],
+        "演练记录数": len(snap["演练记录"]),
+        "说明": "弦笼实验台运行中。左侧弦册选工况，中间弦床看轮廓，右侧闸列看裁决，底栏跑演练与摘要；五处数据按轮次同轮对齐。",
     }
 
 
@@ -122,51 +113,42 @@ def catalog():
 
 @app.post("/api/solve")
 def solve(body: CaseBody):
-    ids = {c["编号"] for c in CASES}
-    if body.编号 not in ids:
-        raise HTTPException(400, "未知工况")
+    _validate_case(body.编号)
     r = ws.solve(body.编号, SOLVE_MS_LIMIT)
+    round_ = ledger.apply_solve(body.编号, r, path_tag=body.路径)
     return {
         "结果": r,
-        "门闩": _gates(r, None),
-        "班次": {
-            "求解次数": ws.stats.solve_count,
-            "安检次数": ws.stats.asan_count,
-            "演练次数": ws.stats.drill_count,
-        },
+        "门闩": round_.gates,
+        "班次": _班次(),
+        "轮次": round_.bundle(),
     }
 
 
 @app.post("/api/asan")
 def asan(body: CaseBody):
-    ids = {c["编号"] for c in CASES}
-    if body.编号 not in ids:
-        raise HTTPException(400, "未知工况")
+    _validate_case(body.编号)
     r = ws.asan_run(body.编号, ASAN_MS_LIMIT)
+    round_ = ledger.apply_asan(body.编号, r, path_tag=body.路径)
     return {
         "结果": r,
-        "门闩": _gates(ws._last_solve, r),
-        "班次": {
-            "求解次数": ws.stats.solve_count,
-            "安检次数": ws.stats.asan_count,
-            "演练次数": ws.stats.drill_count,
-        },
+        "门闩": round_.gates,
+        "班次": _班次(),
+        "轮次": round_.bundle(),
     }
 
 
 @app.post("/api/drill")
 def drill(body: DrillBody):
-    d = next((x for x in DRILLS if x["编号"] == body.编号), None)
-    if not d:
-        raise HTTPException(400, "未知演练")
+    d = _validate_drill(body.编号)
     case_id = d["工况"]
+    # 演练内部的求解 / 安检都是针对演练绑定工况的真实新进程，计入对应班次读数。
     solve_r = ws.solve(case_id, SOLVE_MS_LIMIT)
     asan_r = None
     if d.get("要安检"):
         asan_r = ws.asan_run(case_id, ASAN_MS_LIMIT)
     ws.stats.drill_count += 1
 
-    checks = []
+    checks: list[dict[str, Any]] = []
     if "期望总通过" in d:
         checks.append(("总通过", bool(solve_r.get("总通过")) == bool(d["期望总通过"])))
     if d.get("期望稳定比红"):
@@ -174,44 +156,154 @@ def drill(body: DrillBody):
     if "期望安检净" in d and asan_r is not None:
         checks.append(("安检净", bool(asan_r.get("安检净")) == bool(d["期望安检净"])))
     passed = all(ok for _, ok in checks) if checks else bool(solve_r.get("总通过"))
+    check_dicts = [{"项": k, "通过": v} for k, v in checks]
+
+    round_, rec = ledger.apply_drill(
+        d,
+        solve_r,
+        asan_r,
+        check_dicts,
+        passed,
+        path_tag=body.路径,
+        side=body.旁侧,
+    )
 
     return {
         "演练": d,
         "求解": solve_r,
         "安检": asan_r,
-        "核对": [{"项": k, "通过": v} for k, v in checks],
+        "核对": check_dicts,
         "演练通过": passed,
-        "门闩": _gates(solve_r, asan_r),
-        "班次": {
-            "求解次数": ws.stats.solve_count,
-            "安检次数": ws.stats.asan_count,
-            "演练次数": ws.stats.drill_count,
-        },
+        "门闩": round_.gates,
+        "班次": _班次(),
+        "轮次": round_.bundle(),
+        "演练记录": rec,
     }
 
 
 @app.get("/api/last")
 def last():
+    round_ = ledger.active_round()
+    if round_ is None:
+        from .ledger import compute_gates
+
+        empty_gates = compute_gates(None, None, ws.stats.process_faults,
+                                   SOLVE_MS_LIMIT, ASAN_MS_LIMIT)
+        return {
+            "最近求解": None,
+            "最近安检": None,
+            "门闩": empty_gates,
+            "轮次": None,
+            "班次": _班次(),
+        }
     return {
-        "最近求解": ws._last_solve,
-        "最近安检": ws._last_asan,
-        "门闩": _gates(ws._last_solve, ws._last_asan),
+        "最近求解": round_.solve,
+        "最近安检": round_.asan,
+        "门闩": round_.gates,
+        "轮次": round_.bundle(),
+        "班次": _班次(),
     }
 
 
+@app.get("/api/rounds")
+def rounds():
+    """轮次台账快照：页面五处展示与接口判定的唯一同源数据。"""
+    return ledger.snapshot()
+
+
 @app.get("/api/export")
-def export():
-    s = ws._last_solve or {}
-    a = ws._last_asan or {}
-    lines = [
-        f"弦况摘要",
-        f"工况：{s.get('工况标题') or '（尚未求解）'}",
-        f"总通过：{'是' if s.get('总通过') else '否'}",
-        f"稳定比：{s.get('稳定比')}（{'过' if s.get('稳定比通过') else '红'}）",
-        f"能量漂移：{s.get('能量漂移')}（{'过' if s.get('能量通过') else '红'}）",
-        f"最大对照误差：{s.get('最大对照误差')}（{'过' if s.get('对照通过') else '红'}）",
-        f"安检：{a.get('安检说明') or '未跑'}",
-        f"摘要：{s.get('摘要') or ''}",
-        f"求解次数：{ws.stats.solve_count}；安检次数：{ws.stats.asan_count}；演练次数：{ws.stats.drill_count}",
-    ]
-    return {"文本": "\n".join(lines), "行": lines}
+def export(case: str | None = Query(default=None, description="指定工况编号；缺省为当前工作台轮次")):
+    if case is not None:
+        _validate_case(case)
+    round_ = ledger.round_for_export(case)
+    exported_at = format_clock()
+    if round_ is None:
+        lines = [
+            "弦况摘要",
+            f"导出时刻：{exported_at}",
+            "工况：（尚未推进）",
+            "当前工况尚无轮次记录；请先执行推进求解（倒序入口读取旧摘要不会产生新轮次）。",
+            "班次：求解 %d；安检 %d；演练 %d"
+            % (ws.stats.solve_count, ws.stats.asan_count, ws.stats.drill_count),
+        ]
+        return {
+            "文本": "\n".join(lines),
+            "行": lines,
+            "导出时刻": exported_at,
+            "轮次号": None,
+            "工况编号": case,
+            "轮次": None,
+        }
+    text = "\n".join(round_.summary_lines)
+    return {
+        "文本": text,
+        "行": round_.summary_lines,
+        "导出时刻": exported_at,
+        "导出时刻毫秒": int(__import__("time").time() * 1000),
+        "轮次号": round_.round_id,
+        "工况编号": round_.case_id,
+        "对齐": round_.alignment,
+        "轮次": round_.bundle(),
+    }
+
+
+# ---------------- 取证样本（红态 / 绿态 / 档案 / 记录） ----------------
+
+def _safe_evidence_path(rel: str) -> Path | None:
+    rel = (rel or "").strip().lstrip("/")
+    if ".." in Path(rel).parts:
+        return None
+    for root in EVIDENCE_ROOTS:
+        p = (root / rel).resolve()
+        try:
+            p.relative_to(root.resolve())
+        except ValueError:
+            continue
+        if p.is_file():
+            return p
+    return None
+
+
+@app.get("/api/evidence/list")
+def evidence_list():
+    items: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for root in EVIDENCE_ROOTS:
+        if not root.exists():
+            continue
+        for p in sorted(root.rglob("*")):
+            if not p.is_file():
+                continue
+            rel = str(p.relative_to(root))
+            key = rel
+            if key in seen:
+                continue
+            seen.add(key)
+            items.append({
+                "路径": rel,
+                "字节": p.stat().st_size,
+                "修改时刻": format_clock(p.stat().st_mtime * 1000),
+            })
+    manifest = None
+    for root in EVIDENCE_ROOTS:
+        mp = root / "manifest.json"
+        if mp.is_file():
+            try:
+                manifest = json.loads(mp.read_text(encoding="utf-8"))
+                break
+            except OSError:
+                pass
+    return {"样本": items, "清单": manifest, "根目录": [str(r) for r in EVIDENCE_ROOTS]}
+
+
+@app.get("/api/evidence/file")
+def evidence_file(path: str = Query(...)):
+    p = _safe_evidence_path(path)
+    if p is None:
+        raise HTTPException(404, "取证文件不存在")
+    if p.suffix.lower() == ".json":
+        try:
+            return JSONResponse(json.loads(p.read_text(encoding="utf-8")))
+        except (OSError, json.JSONDecodeError):
+            return JSONResponse({"文本": p.read_text(encoding="utf-8", errors="replace")})
+    return JSONResponse({"路径": path, "文本": p.read_text(encoding="utf-8", errors="replace")})

@@ -1,8 +1,10 @@
 # -*- coding: utf-8 -*-
 from __future__ import annotations
 
+import json
 import os
 import re
+import shutil
 import subprocess
 import time
 from dataclasses import dataclass, field
@@ -44,12 +46,69 @@ class WaveWorkspace:
         self._bin_asan = self.build_a / "wavecage_run"
         return {"普通编译": ok_n, "净化编译": ok_a}
 
+    def _build_fingerprint(self) -> dict[str, Any]:
+        files = [self.cpp / "CMakeLists.txt"]
+        scan_error: OSError | None = None
+        for sub in ("src", "apps", "include"):
+            d = self.cpp / sub
+            if not d.exists():
+                continue
+            # DrvFs/高负载下 rglob 偶发 ENOMEM/EIO：短重试，避免一次扫描抖动把
+            # /api/status 打成 500。仍失败则降级为带扫描错误标记的指纹（触发一次
+            # 受限并行度的重建，而不是让整个验收中断）。
+            for attempt in range(3):
+                try:
+                    files.extend(p for p in d.rglob("*") if p.is_file())
+                    scan_error = None
+                    break
+                except OSError as e:  # noqa: PERF203
+                    scan_error = e
+                    time.sleep(0.4 * (attempt + 1))
+        fp = {
+            str(p.relative_to(self.cpp)): p.stat().st_mtime_ns
+            for p in sorted(files)
+            if p.exists()
+        }
+        if scan_error is not None:
+            fp["__scan_error__"] = f"{type(scan_error).__name__}: {scan_error}"
+        return fp
+
     def _cmake_build(self, build_dir: Path, asan: bool) -> bool:
         build_dir.mkdir(parents=True, exist_ok=True)
         bin_path = build_dir / "wavecage_run"
-        if bin_path.exists() and bin_path.stat().st_mtime >= (self.cpp / "CMakeLists.txt").stat().st_mtime:
-            # still rebuild if any src newer — simple always configure once
-            pass
+        marker = build_dir / ".wavecage-build.json"
+        compiler = shutil.which("g++") or "g++"
+        try:
+            cv = subprocess.run(
+                [compiler, "--version"], capture_output=True, text=True, timeout=15
+            )
+            compiler_version = (cv.stdout or cv.stderr).splitlines()[0] if cv.returncode == 0 else ""
+        except OSError:
+            compiler_version = ""
+        try:
+            fingerprint = self._build_fingerprint()
+        except OSError:
+            fingerprint = {"__scan_failed__": True}
+        marker_data = {
+            "asan": bool(asan),
+            "compiler": compiler,
+            "compiler_version": compiler_version,
+            "sources": fingerprint,
+        }
+        # 二进制与标记都在，且编译器/源码指纹一致时直接复用，避免每次 status 都全量 configure。
+        if bin_path.exists() and marker.exists() and "__scan_error__" not in fingerprint \
+                and not fingerprint.get("__scan_failed__"):
+            try:
+                old = json.loads(marker.read_text(encoding="utf-8"))
+                if (
+                    old.get("asan") == marker_data["asan"]
+                    and old.get("compiler") == marker_data["compiler"]
+                    and old.get("sources") == fingerprint
+                ):
+                    return True
+            except (OSError, json.JSONDecodeError):
+                pass
+
         cmake = [
             "cmake",
             "-S",
@@ -58,15 +117,28 @@ class WaveWorkspace:
             str(build_dir),
             f"-DWAVECAGE_ASAN={'ON' if asan else 'OFF'}",
         ]
-        r1 = subprocess.run(cmake, capture_output=True, text=True)
+        r1 = subprocess.run(cmake, capture_output=True, text=True, timeout=300)
         if r1.returncode != 0:
             return False
+        # 并行度必须封顶：本机内存有限（约 3.4GB），无上限 -j 在冷构建时可并发
+        # 十余个 cc1plus 触发 ENOMEM；本项目编译单元很少，-j2 足够快且稳。
+        jobs = os.environ.get("WAVECAGE_BUILD_JOBS", "2").strip() or "2"
         r2 = subprocess.run(
-            ["cmake", "--build", str(build_dir), "-j"],
+            ["cmake", "--build", str(build_dir), "--parallel", jobs],
             capture_output=True,
             text=True,
+            timeout=600,
         )
-        return r2.returncode == 0 and bin_path.exists()
+        ok = r2.returncode == 0 and bin_path.exists()
+        if ok:
+            try:
+                marker.write_text(
+                    json.dumps(marker_data, ensure_ascii=False, indent=2),
+                    encoding="utf-8",
+                )
+            except OSError:
+                pass
+        return ok
 
     def tool_status(self) -> dict[str, bool]:
         gpp = subprocess.run(["g++", "--version"], capture_output=True, text=True)
@@ -88,8 +160,10 @@ class WaveWorkspace:
             out[k.strip()] = v.strip()
         disp = out.get("位移表", "")
         samples: list[dict[str, Any]] = []
+        full_table: list[float] = []
         if disp:
             vals = [float(x) for x in disp.split(",") if x != ""]
+            full_table = vals
             # sample up to 24 points evenly
             n = len(vals)
             step = max(1, n // 24)
@@ -118,6 +192,10 @@ class WaveWorkspace:
             "格点数": int(float(out.get("格点数") or 0)),
             "摘要": out.get("摘要", ""),
             "位移抽样": samples,
+            "位移全表": [round(v, 9) for v in full_table],
+            "稳定比门限": float(out.get("稳定比门限") or 1.0),
+            "对照误差门限": float(out.get("对照误差门限") or 0) or None,
+            "能量漂移门限": float(out.get("能量漂移门限") or 0) or None,
             "原始退出码": None,
         }
 
@@ -148,30 +226,38 @@ class WaveWorkspace:
         except subprocess.TimeoutExpired:
             self.stats.process_faults += 1
             return {
+                "工况编号": case_id,
                 "总通过": False,
-                "摘要": "求解超时",
+                "摘要": "净化安检超时" if asan else "求解超时",
                 "耗时毫秒": (time.perf_counter() - t0) * 1000,
                 "稳定比通过": False,
                 "能量通过": False,
                 "对照通过": False,
                 "耗时通过": False,
-                "安检净": False,
+                # 普通求解超时不产生安检结论（与成功路径 asan=False 时一致为 None）；
+                # 净化安检超时则如实记红，供同轮门闩/五面对齐与摘要引用。
+                "安检净": False if asan else None,
                 "进程异常": True,
                 "位移抽样": [],
+                "安检说明": ("净化安检墙钟超过子进程时限（限值 30000ms + 5s；"
+                            "本机空闲时 ASan 二进制仅约 0.1s，出现数十秒通常是整机 CPU 被挤占）"
+                            if asan else "普通求解墙钟超过子进程时限"),
             }
         except OSError:
             self.stats.process_faults += 1
             return {
+                "工况编号": case_id,
                 "总通过": False,
-                "摘要": "进程未能启动",
+                "摘要": "净化安检进程未能启动" if asan else "进程未能启动",
                 "耗时毫秒": (time.perf_counter() - t0) * 1000,
                 "稳定比通过": False,
                 "能量通过": False,
                 "对照通过": False,
                 "耗时通过": False,
-                "安检净": False,
+                "安检净": False if asan else None,
                 "进程异常": True,
                 "位移抽样": [],
+                "安检说明": ("净化安检进程未能启动" if asan else "普通求解进程未能启动"),
             }
 
         ms = (time.perf_counter() - t0) * 1000
